@@ -340,6 +340,7 @@ fn run() -> eframe::Result<()> {
         icon: Some("zapfast".into()),
     });
     let settings = settings::Settings::load(&dirs.settings_file());
+    zapfast::util::prepare_phone_formats();
     // The drawn title bar (Windows and Linux): GNOME's button layout and
     // icons, read once, and the choice every window is made with.
     fastframe_titlebar::init();
@@ -370,6 +371,9 @@ fn run() -> eframe::Result<()> {
         app.toast_error(error);
     }
     if let Some(guard) = &instance {
+        if let Some(error) = guard.legacy_unavailable() {
+            log::info!("not answering launches from 0.15 and earlier: {error}");
+        }
         app.set_remote_control(guard);
     }
     // The first launch owns the slot, so no verb reached a running copy and
@@ -405,6 +409,7 @@ fn run() -> eframe::Result<()> {
         path,
         due: std::time::Instant::now() + std::time::Duration::from_millis(cli.demo_shot_delay),
         asked: false,
+        image: Default::default(),
     });
     #[cfg(feature = "demo")]
     let demo_hover = cli.demo_hover.as_deref().and_then(|value| {
@@ -687,6 +692,8 @@ struct Shot {
     path: std::path::PathBuf,
     due: std::time::Instant,
     asked: bool,
+    /// The picture, once the window has drawn it.
+    image: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
 }
 
 #[cfg(feature = "demo")]
@@ -697,15 +704,13 @@ impl Shell {
         };
         ctx.request_repaint();
         if !shot.asked && std::time::Instant::now() >= shot.due {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            let taken = std::sync::Arc::clone(&shot.image);
+            ctx.request_screenshot(move |image| {
+                *taken.lock().unwrap_or_else(|p| p.into_inner()) = Some(image);
+            });
             shot.asked = true;
         }
-        let image = ctx.input(|input| {
-            input.events.iter().find_map(|event| match event {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
+        let image = shot.image.lock().unwrap_or_else(|p| p.into_inner()).take();
         let Some(image) = image else {
             return;
         };

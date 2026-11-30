@@ -1,7 +1,7 @@
 //! Small formatting helpers shared by the views.
 
 use jiff::civil::Date;
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 
 use crate::i18n::Locale;
 
@@ -45,9 +45,9 @@ fn zone() -> jiff::tz::TimeZone {
 }
 
 /// Converts a Unix timestamp to local time.
-fn zoned(unix_seconds: i64) -> Option<Zoned> {
+fn zoned(unix_seconds: i64) -> Option<ZonedDateTime> {
     let timestamp = Timestamp::from_second(unix_seconds).ok()?;
-    Some(timestamp.to_zoned(zone()))
+    Some(timestamp.to_zoned_datetime(zone()))
 }
 
 /// Today's local date.
@@ -56,7 +56,7 @@ pub fn today() -> Date {
     if let Some(when) = fixed_clock::get().and_then(|clock| zoned(clock.now)) {
         return when.date();
     }
-    Zoned::now().date()
+    ZonedDateTime::now().date()
 }
 
 /// Whether the system shows times on a 12-hour clock. Read once per run.
@@ -185,7 +185,7 @@ mod clock_preference {
 }
 
 /// Time of day on the system's clock, such as "14:05" or "2:05 PM".
-fn hour_minute(when: &Zoned) -> String {
+fn hour_minute(when: &ZonedDateTime) -> String {
     time_of_day(when.hour(), when.minute(), twelve_hour_clock())
 }
 
@@ -235,7 +235,7 @@ pub fn chat_stamp(locale: Locale, unix_seconds: i64) -> String {
     stamp_relative_to(locale, when.date(), today(), &when)
 }
 
-fn stamp_relative_to(locale: Locale, date: Date, today: Date, when: &Zoned) -> String {
+fn stamp_relative_to(locale: Locale, date: Date, today: Date, when: &ZonedDateTime) -> String {
     let days = today
         .since(date)
         .map(|span| span.get_days())
@@ -343,7 +343,7 @@ pub fn last_seen(locale: Locale, unix_seconds: i64) -> String {
     last_seen_relative_to(locale, today(), &when)
 }
 
-fn last_seen_relative_to(locale: Locale, today: Date, when: &Zoned) -> String {
+fn last_seen_relative_to(locale: Locale, today: Date, when: &ZonedDateTime) -> String {
     use crate::i18n::gettext;
     let date = when.date();
     let time = hour_minute(when);
@@ -403,11 +403,15 @@ pub fn day_bounds(date: Date) -> Option<(i64, i64)> {
 /// midnight a clock change skips starts when the clock resumes, and the
 /// range is 23 or 25 hours long around a change.
 fn day_bounds_in(date: Date, zone: &jiff::tz::TimeZone) -> Option<(i64, i64)> {
-    let start = date.to_zoned(zone.clone()).ok()?.start_of_day().ok()?;
+    let start = date
+        .to_zoned_datetime(zone.clone())
+        .ok()?
+        .start_of_day()
+        .ok()?;
     let end = date
         .tomorrow()
         .ok()?
-        .to_zoned(zone.clone())
+        .to_zoned_datetime(zone.clone())
         .ok()?
         .start_of_day()
         .ok()?;
@@ -469,9 +473,41 @@ pub fn weekday_headings(locale: Locale) -> [String; 7] {
     .map(|weekday| weekday_name(locale, weekday).chars().take(2).collect())
 }
 
+/// A month's name in a date, after the day's number: "23 September". A
+/// language that declines its names keeps another form there, Polish
+/// "23 września" for "wrzesień", so the form is a message of its own. A
+/// catalog without it, or with one form for both uses, keeps [`month_name`].
+fn month_in_date(locale: Locale, month: i8) -> String {
+    use crate::i18n::pgettext;
+    let dated = match month {
+        1 => pgettext(locale, "month in a date", "January"),
+        2 => pgettext(locale, "month in a date", "February"),
+        3 => pgettext(locale, "month in a date", "March"),
+        4 => pgettext(locale, "month in a date", "April"),
+        5 => pgettext(locale, "month in a date", "May"),
+        6 => pgettext(locale, "month in a date", "June"),
+        7 => pgettext(locale, "month in a date", "July"),
+        8 => pgettext(locale, "month in a date", "August"),
+        9 => pgettext(locale, "month in a date", "September"),
+        10 => pgettext(locale, "month in a date", "October"),
+        11 => pgettext(locale, "month in a date", "November"),
+        _ => pgettext(locale, "month in a date", "December"),
+    };
+    // An entry a catalog lacks or leaves empty is the English name, and
+    // English has no catalog to name it by.
+    if dated.as_ref() == month_name(Locale::English, month) {
+        month_name(locale, month)
+    } else {
+        dated.into_owned()
+    }
+}
+
 /// A date as "23 Sep 2026".
 pub fn short_date(locale: Locale, date: Date) -> String {
-    let month: String = month_name(locale, date.month()).chars().take(3).collect();
+    let month: String = month_in_date(locale, date.month())
+        .chars()
+        .take(3)
+        .collect();
     format!("{} {month} {}", date.day(), date.year())
 }
 
@@ -481,7 +517,7 @@ pub fn long_date(locale: Locale, date: Date) -> String {
         "{}, {} {} {}",
         weekday_name(locale, date.weekday()),
         date.day(),
-        month_name(locale, date.month()),
+        month_in_date(locale, date.month()),
         date.year()
     )
 }
@@ -554,9 +590,11 @@ pub fn search_key(text: &str) -> String {
             .filter(|c| marks.get(*c) != GeneralCategory::NonspacingMark),
     );
     // A word-final Σ lowercases to ς, which would never match a query typed
-    // with Σ: both forms become σ so one sigma matches the other.
+    // with Σ: both forms become σ so one sigma matches the other. ß becomes
+    // ss, as full case folding does, so "Weiß" matches "WEISS" typed.
     stripped
         .to_lowercase()
+        .replace('ß', "ss")
         .chars()
         .map(|c| if c == 'ς' { 'σ' } else { c })
         .collect()
@@ -658,17 +696,60 @@ pub fn call_duration(seconds: u64) -> String {
 
 /// Formats a phone number with a plus sign and country-appropriate grouping.
 pub fn phone(digits: &str) -> String {
+    const E164_MAX_DIGITS: usize = 15;
+    // The crate keeps only 100 compiled patterns, so numbers from many
+    // countries cost a millisecond or more each, every time: the chat list
+    // asks every frame. Starts over when full: a number seen again is
+    // parsed once more.
+    const CACHED_NUMBERS: usize = 4096;
+    static FORMATTED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, String>>,
+    > = std::sync::LazyLock::new(Default::default);
     let digits: String = digits.chars().filter(char::is_ascii_digit).collect();
     if digits.is_empty() {
         return String::new();
     }
-    if let Some(formatted) = brazilian_phone(&digits).or_else(|| french_phone(&digits)) {
-        return formatted;
+    if digits.len() > E164_MAX_DIGITS {
+        return grouped(&digits);
     }
-    let (country, national) = digits.split_at(country_code_len(&digits).min(digits.len()));
+    let cache = || {
+        FORMATTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some(known) = cache().get(&digits) {
+        return known.clone();
+    }
+    let formatted = international_format(&digits).unwrap_or_else(|| grouped(&digits));
+    let mut cache = cache();
+    if cache.len() >= CACHED_NUMBERS {
+        cache.clear();
+    }
+    cache.entry(digits).or_insert(formatted).clone()
+}
+
+/// Reads libphonenumber's metadata on a thread of its own, so the first
+/// number the chat list formats does not wait for it on the interface
+/// thread (about 50 ms in a release build).
+pub fn prepare_phone_formats() {
+    let _ = std::thread::Builder::new()
+        .name("phone-formats".into())
+        .spawn(|| international_format("41791234567"));
+}
+
+fn international_format(digits: &str) -> Option<String> {
+    let number = phonenumber::parse(None, format!("+{digits}")).ok()?;
+    phonenumber::is_valid(&number).then(|| {
+        number
+            .format()
+            .mode(phonenumber::Mode::International)
+            .to_string()
+    })
+}
+
+fn grouped(digits: &str) -> String {
+    let (country, national) = digits.split_at(country_code_len(digits).min(digits.len()));
     let mut out = format!("+{country}");
-    // Approximate national grouping: threes, with the last four together
-    // rather than leaving a lone digit.
     let mut start = 0;
     while start < national.len() {
         let end = match national.len() - start {
@@ -699,55 +780,6 @@ fn country_code_len(digits: &str) -> usize {
     } else {
         3
     }
-}
-
-/// Formats Brazil's `+55` numbers as `(DDD) XXXX-XXXX` or `(DDD) XXXXX-XXXX`.
-///
-/// WhatsApp stores direct-chat ids in international form, while Brazilian
-/// numbers use a two-digit area code and either eight-digit fixed lines or
-/// nine-digit mobile numbers.
-fn brazilian_phone(digits: &str) -> Option<String> {
-    let national = digits.strip_prefix("55")?;
-    let subscriber_len = match national.len() {
-        10 | 11 => national.len() - 2,
-        _ => return None,
-    };
-    let area = &national[..2];
-    let subscriber = &national[2..2 + subscriber_len];
-    let split = subscriber.len() - 4;
-    Some(format!(
-        "+55 ({area}) {}-{}",
-        &subscriber[..split],
-        &subscriber[split..]
-    ))
-}
-
-/// Formats France's `+33` numbers as `+33 6 12 34 56 78`, and the overseas
-/// departments that share its nine-digit plan (`+262` Réunion and Mayotte,
-/// `+590` Guadeloupe, `+594` French Guiana, `+596` Martinique) as
-/// `+262 692 12 34 56`.
-///
-/// French numbers are written in pairs. A metropolitan number leads with
-/// one digit, except the `8` service numbers, which lead with three like the
-/// overseas ones; these are libphonenumber's international formats.
-fn french_phone(digits: &str) -> Option<String> {
-    let (country, national) = ["33", "262", "590", "594", "596"]
-        .into_iter()
-        .find_map(|code| Some((code, digits.strip_prefix(code)?)))?;
-    if national.len() != 9 {
-        return None;
-    }
-    let lead = if country == "33" && !national.starts_with('8') {
-        1
-    } else {
-        3
-    };
-    let mut out = format!("+{country} {}", &national[..lead]);
-    for start in (lead..national.len()).step_by(2) {
-        out.push(' ');
-        out.push_str(&national[start..start + 2]);
-    }
-    Some(out)
 }
 
 /// The machine's hostname, or an empty string if it cannot be read.
@@ -1202,6 +1234,24 @@ mod tests {
     }
 
     #[test]
+    fn search_keys_drop_accents_in_other_scripts() {
+        for (name, typed) in [
+            ("Íñigo Muñoz", "inigo munoz"),
+            ("Begoña Núñez", "BEGONA NUNEZ"),
+            ("François Lefèvre", "francois lefevre"),
+            ("Jürgen Müller", "jurgen muller"),
+            ("Νίκος", "νικος"),
+            ("Алёна", "алена"),
+            ("مُحَمَّد", "محمد"),
+            ("がくと", "かくと"),
+            ("Weiß", "WEISS"),
+            ("STRAẞE", "strasse"),
+        ] {
+            assert_eq!(search_key(name), search_key(typed), "{name}");
+        }
+    }
+
+    #[test]
     fn the_shipped_icon_draws_without_svg_filters() {
         // Qt's SVG renderer rejects filter primitives such as feFuncA, and a
         // tray that asks for the themed icon then draws a missing-icon
@@ -1213,25 +1263,37 @@ mod tests {
     #[test]
     fn phone_numbers_are_grouped() {
         assert_eq!(phone("393331234567"), "+39 333 123 4567");
-        assert_eq!(phone("15551234567"), "+1 555 123 4567");
-        assert_eq!(phone("79161234567"), "+7 916 123 4567");
-        assert_eq!(phone("584241234567"), "+58 424 123 4567");
+        assert_eq!(phone("12125551234"), "+1 212-555-1234");
+        assert_eq!(phone("79161234567"), "+7 916 123-45-67");
+        assert_eq!(phone("584241234567"), "+58 424-1234567");
         assert_eq!(phone("2348031234567"), "+234 803 123 4567");
-        assert_eq!(phone("97150123456"), "+971 501 234 56");
-        assert_eq!(phone("5511999999999"), "+55 (11) 99999-9999");
-        assert_eq!(phone("551140028922"), "+55 (11) 4002-8922");
-        assert_eq!(phone("551149508333"), "+55 (11) 4950-8333");
-        assert_eq!(phone("+55 (11) 99999-9999"), "+55 (11) 99999-9999");
+        assert_eq!(phone("447911123456"), "+44 7911 123456");
+        assert_eq!(phone("4915123456789"), "+49 1512 3456789");
+        assert_eq!(phone("919876543210"), "+91 98765 43210");
+        assert_eq!(phone("8613812345678"), "+86 138 1234 5678");
+        assert_eq!(phone("41791234567"), "+41 79 123 45 67");
+        assert_eq!(phone("41441234567"), "+41 44 123 45 67");
+        assert_eq!(phone("41800123456"), "+41 800 123 456");
+        assert_eq!(phone("+41 79 123 45 67"), "+41 79 123 45 67");
         assert_eq!(phone("33612345678"), "+33 6 12 34 56 78");
         assert_eq!(phone("33142685300"), "+33 1 42 68 53 00");
         assert_eq!(phone("33899123456"), "+33 899 12 34 56");
-        assert_eq!(phone("+33 6 12 34 56 78"), "+33 6 12 34 56 78");
         assert_eq!(phone("262692123456"), "+262 692 12 34 56");
         assert_eq!(phone("590690123456"), "+590 690 12 34 56");
         assert_eq!(phone("594694123456"), "+594 694 12 34 56");
         assert_eq!(phone("596696123456"), "+596 696 12 34 56");
-        // A French number of the wrong length keeps the general grouping.
+        assert_eq!(phone("5511999999999"), "+55 11 99999-9999");
+        assert_eq!(phone("551140028922"), "+55 11 4002-8922");
+        assert_eq!(phone("551149508333"), "+55 11 4950-8333");
+        assert_eq!(phone("+55 (11) 99999-9999"), "+55 11 99999-9999");
+        assert_eq!(phone("551199999999"), "+55 119 999 9999");
+        assert_eq!(phone("15551234567"), "+1 555 123 4567");
+        assert_eq!(phone("97150123456"), "+971 501 234 56");
         assert_eq!(phone("3361234567"), "+33 612 345 67");
+        assert_eq!(phone("4179123456"), "+41 791 234 56");
+        assert_eq!(phone("1234567890123456"), "+1 234 567 890 123 456");
+        assert_eq!(phone("50481234567"), "+504 8123-4567");
+        assert_eq!(phone("50422345678"), "+504 2234-5678");
         assert_eq!(phone(""), "");
     }
 
@@ -1239,7 +1301,7 @@ mod tests {
     fn stamps_fall_back_to_dates() {
         let when = Timestamp::from_second(1_700_000_000)
             .expect("valid")
-            .to_zoned(jiff::tz::TimeZone::UTC);
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let date = when.date();
         assert_eq!(
             stamp_relative_to(Locale::English, date, date, &when),
@@ -1276,7 +1338,7 @@ mod tests {
         // Tuesday 14 November 2023, 22:13 UTC.
         let when = Timestamp::from_second(1_700_000_000)
             .expect("valid")
-            .to_zoned(jiff::tz::TimeZone::UTC);
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let date = when.date();
         let time = time_of_day(22, 13, twelve_hour_clock());
         let later = |days: i64| {
@@ -1332,37 +1394,78 @@ mod tests {
         );
     }
 
+    /// A catalog with no month form for dates, every one until a language
+    /// declines its names, keeps its translated name: asking for the form
+    /// must not turn the date English (#1162).
     #[test]
-    fn brazilian_portuguese_stamps_are_translated() {
+    fn a_date_keeps_its_translated_month_without_the_form_for_dates() {
+        let date = jiff::civil::date(2026, 11, 26);
+        for locale in Locale::ALL {
+            let plain = month_name(locale, 11);
+            if plain == "November" {
+                continue;
+            }
+            let long = long_date(locale, date);
+            assert!(long.ends_with(" 2026") && long.contains(" 26 "), "{long}");
+            assert!(!long.contains("November"), "{long}");
+            let short = short_date(locale, date);
+            assert!(
+                short.starts_with("26 ") && short.ends_with(" 2026"),
+                "{short}"
+            );
+            if !plain.starts_with("Nov") {
+                assert!(!short.contains("Nov"), "{short}");
+            }
+        }
+    }
+
+    /// Polish writes a month after a day's number in its genitive form,
+    /// "26 listopada 2026", and a calendar heading in the plain one (#1162).
+    #[test]
+    fn polish_dates_take_the_month_in_a_date() {
+        let date = jiff::civil::date(2026, 11, 26);
+        assert_eq!(
+            long_date(Locale::Polish, date),
+            format!(
+                "{}, 26 listopada 2026",
+                weekday_name(Locale::Polish, date.weekday())
+            )
+        );
+        assert_eq!(short_date(Locale::Polish, date), "26 lis 2026");
+        assert_eq!(month_heading(Locale::Polish, date), "listopad 2026");
+        assert_eq!(month_in_date(Locale::Polish, 9), "września");
+    }
+
+    #[test]
+    fn portuguese_stamps_are_translated() {
         let when = Timestamp::from_second(1_700_000_000)
             .expect("valid")
-            .to_zoned(jiff::tz::TimeZone::UTC);
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let date = when.date();
-        assert_eq!(
-            stamp_relative_to(
-                Locale::PortugueseBrazil,
-                date,
-                date.tomorrow().expect("date"),
-                &when
-            ),
-            "Ontem"
-        );
-        assert_eq!(
-            stamp_relative_to(
-                Locale::PortugueseBrazil,
-                date,
-                date.checked_add(jiff::Span::new().days(3)).expect("date"),
-                &when
-            ),
-            "Terça-feira"
-        );
+        for locale in [Locale::PortugueseBrazil, Locale::PortuguesePortugal] {
+            assert_eq!(
+                stamp_relative_to(locale, date, date.tomorrow().expect("date"), &when),
+                "Ontem",
+                "{locale:?}"
+            );
+            assert_eq!(
+                stamp_relative_to(
+                    locale,
+                    date,
+                    date.checked_add(jiff::Span::new().days(3)).expect("date"),
+                    &when
+                ),
+                "Terça-feira",
+                "{locale:?}"
+            );
+        }
     }
 
     #[test]
     fn turkish_stamps_are_translated() {
         let when = Timestamp::from_second(1_700_000_000)
             .expect("valid")
-            .to_zoned(jiff::tz::TimeZone::UTC);
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let date = when.date();
         assert_eq!(
             stamp_relative_to(Locale::Turkish, date, date.tomorrow().expect("date"), &when),
