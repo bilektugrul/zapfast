@@ -487,7 +487,10 @@ fn build_client(proxy: Option<&str>) -> Option<reqwest::Client> {
         Some(proxy) => builder.proxy(reqwest::Proxy::all(proxy).ok()?),
         None => builder.dns_resolver(Arc::new(GuardedResolver)),
     };
-    builder.build().ok()
+    builder
+        .build()
+        .map_err(|error| log::warn!("link preview: client: {error}"))
+        .ok()
 }
 
 /// The video a YouTube link plays.
@@ -533,15 +536,23 @@ async fn fetch_youtube(
         .append_pair("url", &format!("https://www.youtube.com/watch?v={id}"))
         .append_pair("format", "json");
     let info = async {
-        let response = client.get(oembed).send().await.ok()?;
+        let response = client
+            .get(oembed)
+            .send()
+            .await
+            .map_err(|error| log::warn!("link preview: oembed: {:?}", error.without_url()))
+            .ok()?;
         if !response.status().is_success() {
+        log::warn!("link preview: status {}", response.status());
             return None;
         }
         let (bytes, truncated) = read_body(response, 64 * 1024).await?;
         if truncated {
             return None;
         }
-        serde_json::from_slice::<OEmbed>(&bytes).ok()
+        serde_json::from_slice::<OEmbed>(&bytes)
+            .map_err(|error| log::warn!("link preview: oembed json: {error}"))
+            .ok()
     };
     let picture = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
     let (info, thumbnail) = tokio::join!(info, fetch_image(client, &picture));
@@ -566,6 +577,7 @@ async fn fetch_youtube(
 pub(super) async fn fetch(url: String, clients: Clients) -> Option<ComposedPreview> {
     tokio::time::timeout(TOTAL_TIME, fetch_inner(url, &clients))
         .await
+        .map_err(|_| log::warn!("link preview: timed out"))
         .ok()
         .flatten()
 }
@@ -584,8 +596,14 @@ async fn fetch_inner(url: String, clients: &Clients) -> Option<ComposedPreview> 
         return Some(preview);
     }
 
-    let response = client.get(parsed).send().await.ok()?;
+    let response = client
+            .get(parsed)
+            .send()
+            .await
+            .map_err(|error| log::warn!("link preview: page: {:?}", error.without_url()))
+            .ok()?;
     if !response.status().is_success() {
+        log::warn!("link preview: status {}", response.status());
         return None;
     }
     let is_html = response
@@ -599,6 +617,7 @@ async fn fetch_inner(url: String, clients: &Clients) -> Option<ComposedPreview> 
                 .starts_with("text/html")
         });
     if !is_html {
+        log::warn!("link preview: not html");
         return None;
     }
     let base = response.url().clone();
@@ -632,8 +651,14 @@ async fn fetch_image(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     if !literal_host_allowed(&url) {
         return None;
     }
-    let response = client.get(url).send().await.ok()?;
+    let response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|error| log::warn!("link preview: image: {:?}", error.without_url()))
+            .ok()?;
     if !response.status().is_success() {
+        log::warn!("link preview: status {}", response.status());
         return None;
     }
     let (bytes, truncated) = read_body(response, MAX_IMAGE).await?;
