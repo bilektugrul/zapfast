@@ -1,0 +1,30 @@
+name: Checks
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch to check
+        required: true
+        default: main
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  check:
+    name: checks (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: jdx/mr-boxington-action@v1
+        with:
+          cache-generation: windows-checks-v1
+      - run: cargo fmt --all --check
+      - run: mbx clippy --locked --all-targets -- -D warnings
+      - run: mbx test --locked --all-targets
